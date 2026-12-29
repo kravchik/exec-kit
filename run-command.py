@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,7 +23,17 @@ import uuid
 from typing import BinaryIO, Mapping, Sequence
 
 
-TEMP_LOGS_ROOT = Path("/tmp") / f"rc-{os.getuid()}"
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import _winapi
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+TEMP_LOGS_ROOT = Path(tempfile.gettempdir()) if WINDOWS else Path("/tmp") / f"rc-{os.getuid()}"
+ARTIFACT_LOCATION = (
+    "%TEMP%\\exec-kit-<run-id>\\" if WINDOWS else "/tmp/rc-<uid>/<run-id>/"
+)
 
 DEFAULT_TIMEOUT_SEC = 60.0
 MAX_TIMEOUT_SEC = 1800.0
@@ -183,7 +195,8 @@ class SignalCapture:
         self.received_signal = signum
 
     def __enter__(self) -> SignalCapture:
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        platform_signals = (signal.SIGBREAK,) if WINDOWS else (signal.SIGHUP,)
+        for signum in (signal.SIGINT, signal.SIGTERM, *platform_signals):
             self._previous_handlers[signum] = signal.getsignal(signum)
             signal.signal(signum, self._handle)
         return self
@@ -303,7 +316,7 @@ def _parser() -> RunCommandArgumentParser:
             "  stream      live child output and status, without heartbeat "
             "or failure tails\n\n"
             "artifacts:\n"
-            "  directory   /tmp/rc-<uid>/<run-id>/\n"
+            f"  directory   {ARTIFACT_LOCATION}\n"
             "  files       stdout.log, stderr.log, result.json\n\n"
             "runner status:\n"
             "  stdout      artifact directory at start, heartbeat every 10 "
@@ -454,6 +467,8 @@ def _parse_environment(
                 code="invalid_environment",
                 fix="use a name matching `[A-Za-z_][A-Za-z0-9_]*`",
             )
+        if WINDOWS:
+            name = name.upper()
         if name in parsed:
             raise ValidationError(
                 f"environment variable is assigned more than once: {name}",
@@ -476,6 +491,8 @@ def _parse_environment(
                 code="invalid_environment",
                 fix="use a name matching `[A-Za-z_][A-Za-z0-9_]*`",
             )
+        if WINDOWS:
+            name = name.upper()
         if name in removed:
             raise ValidationError(
                 f"environment variable is removed more than once: {name}",
@@ -490,7 +507,9 @@ def _parse_environment(
             )
         removed.add(name)
 
-    environment = dict(base)
+    environment = (
+        {name.upper(): value for name, value in base.items()} if WINDOWS else dict(base)
+    )
     for name in removed:
         environment.pop(name, None)
     environment.update(parsed)
@@ -520,6 +539,8 @@ def _normalize_child_exit_code(returncode: int) -> int:
 def _resolve_executable(
     command: str, *, cwd: Path, environment: Mapping[str, str]
 ) -> Path:
+    if WINDOWS:
+        return _resolve_windows_executable(command, cwd, environment)
     if "/" in command or (os.altsep and os.altsep in command):
         candidate = Path(command).expanduser()
         if not candidate.is_absolute():
@@ -562,6 +583,44 @@ def _resolve_executable(
             ),
         )
     return resolved
+
+
+def _resolve_windows_executable(
+    command: str, cwd: Path, environment: Mapping[str, str]
+) -> Path:
+    requested = Path(command).expanduser()
+    extension = requested.suffix.lower()
+    native_extensions = {".exe", ".com"}
+    if extension and extension not in native_extensions:
+        raise ValidationError(
+            "Windows commands must be native .exe or .com executables",
+            code="invalid_executable",
+            fix="pass an executable path; invoke a shell or interpreter explicitly for scripts",
+        )
+    supplied_path = bool(requested.drive) or "/" in command or "\\" in command
+    search_directories = (
+        [cwd] if supplied_path else
+        [cwd / entry.strip('"') for entry in environment.get("PATH", "").split(os.pathsep)
+         if entry.strip('"')]
+    )
+    executable_extensions = (
+        [""] if extension else
+        [suffix for suffix in environment.get("PATHEXT", ".COM;.EXE").split(os.pathsep)
+         if suffix.lower() in native_extensions]
+    )
+    for directory in search_directories:
+        for suffix in executable_extensions:
+            try:
+                candidate = (directory / (str(requested) + suffix)).resolve(strict=True)
+                if candidate.is_file():
+                    return candidate
+            except OSError:
+                continue
+    raise ValidationError(
+        "Windows executable does not exist or was not found on PATH",
+        code="invalid_executable",
+        fix="pass an existing executable path or correct PATH with `--env PATH=...`",
+    )
 
 
 def parse_request(
@@ -617,9 +676,12 @@ def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
 
 
 def _create_run_directory() -> Path:
-    _ensure_private_directory(TEMP_LOGS_ROOT, label="temporary artifact root")
+    if not WINDOWS:
+        _ensure_private_directory(TEMP_LOGS_ROOT, label="temporary artifact root")
     try:
-        return Path(tempfile.mkdtemp(prefix="", dir=TEMP_LOGS_ROOT))
+        # Windows Python 3.13+ applies a private ACL for mkdtemp's mode 0o700.
+        prefix = "exec-kit-" if WINDOWS else ""
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=TEMP_LOGS_ROOT))
     except OSError as exc:
         raise OperationalError(
             "run artifact directory could not be created",
@@ -627,6 +689,275 @@ def _create_run_directory() -> Path:
             fix="check temporary-directory permissions and available disk space",
             exit_code=START_FAILURE_EXIT_CODE,
         ) from exc
+
+
+# CreateProcessW accepts the job and stdio handles at process creation. The job
+# handle itself is never inherited, so anyone closing the runner also closes
+# the last job handle.
+if WINDOWS:
+    HANDLE = wintypes.HANDLE
+    DWORD = wintypes.DWORD
+    SIZE_T = ctypes.c_size_t
+    LPVOID = wintypes.LPVOID
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    JOB_BASIC_ACCOUNTING_INFORMATION = 1
+    JOB_BASIC_PROCESS_ID_LIST = 3
+    JOB_EXTENDED_LIMIT_INFORMATION = 9
+    JOB_LIMIT_KILL_ON_CLOSE = 0x2000
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x20002
+    PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2000D
+    EXTENDED_STARTUPINFO_PRESENT = 0x80000
+    CREATE_UNICODE_ENVIRONMENT = 0x400
+    ERROR_MORE_DATA = 234
+    STARTF_USESTDHANDLES = 0x100
+
+    class _JobBasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("per_process_time", ctypes.c_int64),
+            ("per_job_time", ctypes.c_int64),
+            ("flags", DWORD),
+            ("min_working_set", SIZE_T),
+            ("max_working_set", SIZE_T),
+            ("active_process_limit", DWORD),
+            ("affinity", SIZE_T),
+            ("priority_class", DWORD),
+            ("scheduling_class", DWORD),
+        ]
+
+    class _JobExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("basic", _JobBasicLimits),
+            ("io_counters", ctypes.c_uint64 * 6),
+            ("process_memory", SIZE_T),
+            ("job_memory", SIZE_T),
+            ("peak_process_memory", SIZE_T),
+            ("peak_job_memory", SIZE_T),
+        ]
+
+    class _JobAccounting(ctypes.Structure):
+        _fields_ = [
+            ("times", ctypes.c_int64 * 4),
+            ("page_faults", DWORD),
+            ("total_processes", DWORD),
+            ("active_processes", DWORD),
+            ("terminated_processes", DWORD),
+        ]
+
+    class _StartupInfo(ctypes.Structure):
+        _fields_ = [
+            ("cb", DWORD),
+            ("reserved", wintypes.LPWSTR),
+            ("desktop", wintypes.LPWSTR),
+            ("title", wintypes.LPWSTR),
+            ("window_and_console", DWORD * 7),
+            ("flags", DWORD),
+            ("show_window", wintypes.WORD),
+            ("reserved_size", wintypes.WORD),
+            ("reserved_bytes", LPVOID),
+            ("stdin", HANDLE),
+            ("stdout", HANDLE),
+            ("stderr", HANDLE),
+        ]
+
+    class _StartupInfoEx(ctypes.Structure):
+        _fields_ = [("info", _StartupInfo), ("attributes", LPVOID)]
+
+    class _ProcessInformation(ctypes.Structure):
+        _fields_ = [
+            ("process", HANDLE), ("thread", HANDLE),
+            ("pid", DWORD), ("thread_id", DWORD),
+        ]
+
+    def _winapi_function(name, result, *arguments):
+        function = getattr(kernel32, name)
+        function.argtypes = arguments
+        function.restype = result
+        return function
+
+    _create_job = _winapi_function(
+        "CreateJobObjectW", HANDLE, LPVOID, wintypes.LPCWSTR
+    )
+    _set_job = _winapi_function(
+        "SetInformationJobObject", wintypes.BOOL, HANDLE, ctypes.c_int,
+        LPVOID, DWORD
+    )
+    _query_job = _winapi_function(
+        "QueryInformationJobObject", wintypes.BOOL, HANDLE, ctypes.c_int,
+        LPVOID, DWORD, wintypes.LPDWORD
+    )
+    _terminate_job = _winapi_function(
+        "TerminateJobObject", wintypes.BOOL, HANDLE, wintypes.UINT
+    )
+    _initialize_attributes = _winapi_function(
+        "InitializeProcThreadAttributeList", wintypes.BOOL, LPVOID, DWORD,
+        DWORD, ctypes.POINTER(SIZE_T)
+    )
+    _update_attribute = _winapi_function(
+        "UpdateProcThreadAttribute", wintypes.BOOL, LPVOID, DWORD, SIZE_T,
+        LPVOID, SIZE_T, LPVOID, LPVOID
+    )
+    _delete_attributes = _winapi_function(
+        "DeleteProcThreadAttributeList", None, LPVOID
+    )
+    _create_process = _winapi_function(
+        "CreateProcessW", wintypes.BOOL, wintypes.LPCWSTR, wintypes.LPWSTR,
+        LPVOID, LPVOID, wintypes.BOOL, DWORD, LPVOID, wintypes.LPCWSTR,
+        ctypes.POINTER(_StartupInfoEx), ctypes.POINTER(_ProcessInformation)
+    )
+
+
+class _WindowsJobProcess:
+    def __init__(self, job, information, stdout: BinaryIO, stderr: BinaryIO) -> None:
+        self._job = job
+        self._handle = information.process
+        self.pid = information.pid
+        self.stdout = stdout
+        self.stderr = stderr
+
+    @classmethod
+    def start(cls, request: RunRequest, resources: ExitStack) -> _WindowsJobProcess:
+        with ExitStack() as job_owner, ExitStack() as owned, ExitStack() as launch:
+            job = _create_job(None, None)
+            if not job:
+                raise ctypes.WinError(ctypes.get_last_error())
+            job_owner.callback(_winapi.CloseHandle, job)
+            limits = _JobExtendedLimits()
+            limits.basic.flags = JOB_LIMIT_KILL_ON_CLOSE
+            if not _set_job(
+                job, JOB_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(limits), ctypes.sizeof(limits)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            stdin = launch.enter_context(open(os.devnull, "rb", buffering=0))
+            stdout, stdout_writer = cls._open_pipe(owned, launch)
+            stderr, stderr_writer = cls._open_pipe(owned, launch)
+            handles = (HANDLE * 3)(
+                msvcrt.get_osfhandle(stdin.fileno()),
+                msvcrt.get_osfhandle(stdout_writer),
+                msvcrt.get_osfhandle(stderr_writer),
+            )
+            for handle in handles:
+                os.set_handle_inheritable(handle, True)
+
+            size = SIZE_T()
+            _initialize_attributes(None, 2, 0, ctypes.byref(size))
+            if not size.value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            attributes = ctypes.create_string_buffer(size.value)
+            if not _initialize_attributes(attributes, 2, 0, ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            launch.callback(_delete_attributes, attributes)
+            jobs = (HANDLE * 1)(job)
+            for attribute, value in (
+                (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles),
+                (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs),
+            ):
+                if not _update_attribute(
+                    attributes, 0, attribute, value, ctypes.sizeof(value), None, None
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error())
+
+            startup = _StartupInfoEx()
+            startup.info.cb = ctypes.sizeof(startup)
+            startup.info.flags = STARTF_USESTDHANDLES
+            startup.info.stdin, startup.info.stdout, startup.info.stderr = handles
+            startup.attributes = ctypes.cast(attributes, LPVOID)
+            information = _ProcessInformation()
+            command_line = ctypes.create_unicode_buffer(
+                subprocess.list2cmdline(request.command)
+            )
+            environment = ctypes.create_unicode_buffer(
+                "\0".join(f"{key}={value}" for key, value in sorted(
+                    request.environment.items(), key=lambda entry: entry[0].upper()
+                )) + "\0\0"
+            )
+            flags = (
+                EXTENDED_STARTUPINFO_PRESENT
+                | subprocess.CREATE_NEW_PROCESS_GROUP
+                | CREATE_UNICODE_ENVIRONMENT
+            )
+            if not _create_process(
+                request.command[0], command_line, None, None, True, flags,
+                environment, str(request.cwd), ctypes.byref(startup),
+                ctypes.byref(information),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            owned.callback(_winapi.CloseHandle, information.process)
+            launch.callback(_winapi.CloseHandle, information.thread)
+            process = cls(job, information, stdout, stderr)
+            resources.enter_context(owned.pop_all())
+            resources.enter_context(job_owner.pop_all())
+            return process
+
+    @staticmethod
+    def _open_pipe(owned: ExitStack, launch: ExitStack) -> tuple[BinaryIO, int]:
+        reader, writer = os.pipe()
+        launch.callback(os.close, writer)
+        try:
+            stream = os.fdopen(reader, "rb", buffering=0)
+        except BaseException:
+            os.close(reader)
+            raise
+        return owned.enter_context(stream), writer
+
+    def poll(self) -> int | None:
+        if _winapi.WaitForSingleObject(self._handle, 0) == _winapi.WAIT_TIMEOUT:
+            return None
+        return _winapi.GetExitCodeProcess(self._handle)
+
+    def wait(self, timeout: float) -> int:
+        milliseconds = math.ceil(timeout * 1000)
+        if _winapi.WaitForSingleObject(self._handle, milliseconds) == _winapi.WAIT_TIMEOUT:
+            raise subprocess.TimeoutExpired(str(self.pid), timeout)
+        return _winapi.GetExitCodeProcess(self._handle)
+
+    def has_members(self) -> bool:
+        accounting = _JobAccounting()
+        if not _query_job(
+            self._job, JOB_BASIC_ACCOUNTING_INFORMATION, ctypes.byref(accounting),
+            ctypes.sizeof(accounting), None
+        ):
+            return True
+        return accounting.active_processes != 0
+
+    def snapshot(self) -> tuple[list[dict[str, object]], str | None]:
+        count = 16
+        while count <= 4096:
+            class ProcessIds(ctypes.Structure):
+                _fields_ = [
+                    ("assigned", DWORD), ("listed", DWORD), ("pids", SIZE_T * count)
+                ]
+
+            members = ProcessIds()
+            if _query_job(
+                self._job, JOB_BASIC_PROCESS_ID_LIST, ctypes.byref(members),
+                ctypes.sizeof(members), None
+            ):
+                return [{"pid": pid} for pid in sorted(members.pids[:members.listed])], None
+            if ctypes.get_last_error() != ERROR_MORE_DATA:
+                return [], "snapshot_failed"
+            count = max(count * 2, members.assigned)
+        return [], "snapshot_limit"
+
+    def terminate(self) -> bool:
+        return bool(_terminate_job(self._job, CONTAINMENT_EXIT_CODE))
+
+def _start_child(
+    request: RunRequest, resources: ExitStack
+) -> subprocess.Popen[bytes] | _WindowsJobProcess:
+    if WINDOWS:
+        return _WindowsJobProcess.start(request, resources)
+    return subprocess.Popen(
+        list(request.command),
+        cwd=request.cwd,
+        env=request.environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        shell=False,
+    )
 
 
 def _process_group_exists(pgid: int) -> bool:
@@ -639,12 +970,18 @@ def _process_group_exists(pgid: int) -> bool:
         return True
 
 
+def _has_process_tree(process: subprocess.Popen[bytes] | _WindowsJobProcess) -> bool:
+    if isinstance(process, _WindowsJobProcess):
+        return process.has_members()
+    return _process_group_exists(process.pid)
+
+
 def _wait_for_process_group_exit(
-    process: subprocess.Popen[bytes], *, deadline: float
+    process: subprocess.Popen[bytes] | _WindowsJobProcess, *, deadline: float
 ) -> bool:
     while True:
         process.poll()
-        if not _process_group_exists(process.pid):
+        if not _has_process_tree(process):
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -653,7 +990,7 @@ def _wait_for_process_group_exit(
 
 
 def _wait_for_process_exit(
-    process: subprocess.Popen[bytes], *, deadline: float
+    process: subprocess.Popen[bytes] | _WindowsJobProcess, *, deadline: float
 ) -> bool:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -778,6 +1115,32 @@ def _terminate_process_group(
     )
 
 
+def _terminate_windows_tree(process: _WindowsJobProcess, trigger: str) -> CleanupReport:
+    started = time.monotonic()
+    detected_at = _utc_now()
+    detected, snapshot_error = process.snapshot()
+    kill_sent = process.terminate()
+    deadline = started + KILL_SETTLE_SEC
+    job_empty = _wait_for_process_group_exit(process, deadline=deadline)
+    process_exited = _wait_for_process_exit(process, deadline=deadline)
+    complete = job_empty and process_exited
+    remaining, remaining_error = process.snapshot() if not job_empty else ([], None)
+    return CleanupReport(
+        trigger=trigger,
+        process_group_id=process.pid,
+        detected_at=detected_at,
+        detected_members=detected,
+        snapshot_error=snapshot_error,
+        term_sent=False,
+        kill_sent=kill_sent,
+        duration_sec=round(time.monotonic() - started, 6),
+        complete=complete,
+        process_group_exists=not job_empty,
+        remaining_members=remaining,
+        remaining_snapshot_error=remaining_error,
+    )
+
+
 def _print_cleanup_status(report: CleanupReport) -> None:
     signals: list[str] = []
     if report.term_sent:
@@ -787,10 +1150,14 @@ def _print_cleanup_status(report: CleanupReport) -> None:
     member_count = (
         "?" if report.snapshot_error is not None else str(len(report.detected_members))
     )
+    tree_id = "jobRootPid" if WINDOWS else "pgid"
+    action = "actions=TerminateJobObject" if WINDOWS and report.kill_sent else (
+        "actions=none" if WINDOWS else "signals=" + (",".join(signals) or "none")
+    )
     print(
         f"[run-command] cleanup: reason={report.trigger} "
-        f"pgid={report.process_group_id} members={member_count} "
-        f"signals={','.join(signals) if signals else 'none'} "
+        f"{tree_id}={report.process_group_id} members={member_count} "
+        f"{action} "
         f"complete={str(report.complete).lower()} "
         f"duration={report.duration_sec:.2f}s",
         file=sys.stdout,
@@ -823,9 +1190,9 @@ def _base_result(
         },
         "limits": {
             "timeoutSec": request.timeout_sec,
-            "graceSec": TERMINATION_GRACE_SEC,
+            "graceSec": 0.0 if WINDOWS else TERMINATION_GRACE_SEC,
             "killSettleSec": KILL_SETTLE_SEC,
-            "processSnapshotTimeoutSec": PROCESS_SNAPSHOT_TIMEOUT_SEC,
+            "processSnapshotTimeoutSec": None if WINDOWS else PROCESS_SNAPSHOT_TIMEOUT_SEC,
             "maxOutputBytes": OUTPUT_LIMIT_BYTES,
             "heartbeatSec": (
                 HEARTBEAT_SEC if request.output_mode == "on-failure" else 0.0
@@ -843,7 +1210,8 @@ def _base_result(
 
 def _open_private_binary(path: Path) -> BinaryIO:
     try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        descriptor = os.open(path, flags, 0o600)
         return os.fdopen(descriptor, "wb")
     except OSError as exc:
         raise OperationalError(
@@ -886,11 +1254,11 @@ def _print_failure_tail(label: str, path: Path) -> None:
 
 
 def run(request: RunRequest) -> int:
-    with SignalCapture() as signal_capture:
-        return _run(request, signal_capture)
+    with SignalCapture() as signal_capture, ExitStack() as resources:
+        return _run(request, signal_capture, resources)
 
 
-def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
+def _run(request: RunRequest, signal_capture: SignalCapture, resources: ExitStack) -> int:
     run_dir = _create_run_directory()
     result_path = run_dir / "result.json"
     stdout_path = run_dir / "stdout.log"
@@ -901,7 +1269,7 @@ def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
     _write_json_atomic(result_path, result)
     print(f"[run-command] artifacts: {run_dir}", file=sys.stdout, flush=True)
 
-    process: subprocess.Popen[bytes] | None = None
+    process: subprocess.Popen[bytes] | _WindowsJobProcess | None = None
     stdout_tee: StreamTee | None = None
     stderr_tee: StreamTee | None = None
     child_exit_code: int | None = None
@@ -918,7 +1286,10 @@ def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
         nonlocal cleanup_report
         assert process is not None
         if cleanup_report is None:
-            cleanup_report = _terminate_process_group(process, trigger=trigger)
+            if isinstance(process, _WindowsJobProcess):
+                cleanup_report = _terminate_windows_tree(process, trigger)
+            else:
+                cleanup_report = _terminate_process_group(process, trigger=trigger)
             _print_cleanup_status(cleanup_report)
         return cleanup_report.complete
 
@@ -927,21 +1298,15 @@ def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
             stderr_path
         ) as stderr_log:
             try:
-                process = subprocess.Popen(
-                    list(request.command),
-                    cwd=request.cwd,
-                    env=request.environment,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
-                    shell=False,
-                )
+                process = _start_child(request, resources)
             except OSError as exc:
                 raise OperationalError(
                     "child process could not be started",
                     code="process_start_failed",
-                    fix="check executable permissions and retry the command",
+                    fix=(
+                        "check executable permissions and whether the host permits a nested job"
+                        if WINDOWS else "check executable permissions and retry the command"
+                    ),
                     exit_code=START_FAILURE_EXIT_CODE,
                 ) from exc
             else:
@@ -1014,7 +1379,7 @@ def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
                 if reason == "start_failed":
                     reason = "child_exit"
                     assert child_exit_code is not None
-                    exit_code = _normalize_child_exit_code(child_exit_code)
+                    exit_code = child_exit_code if WINDOWS else _normalize_child_exit_code(child_exit_code)
                     if not _wait_for_process_group_exit(
                         process,
                         deadline=time.monotonic() + PROCESS_GROUP_SETTLE_SEC,
@@ -1029,8 +1394,10 @@ def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
                     tee.thread.join(
                         timeout=max(0.0, stream_deadline - time.monotonic())
                     )
-                process.stdout.close()
-                process.stderr.close()
+                if not stdout_tee.thread.is_alive():
+                    process.stdout.close()
+                if not stderr_tee.thread.is_alive():
+                    process.stderr.close()
                 if stdout_tee.thread.is_alive() or stderr_tee.thread.is_alive():
                     if reason in {"start_failed", "child_exit"}:
                         reason = "stream_cleanup_failed"
@@ -1070,8 +1437,8 @@ def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
     finally:
         if (
             process is not None
-            and process.poll() is None
             and not cleanup_attempted
+            and _has_process_tree(process)
         ):
             cleanup_attempted = True
             cleanup_trigger = (
@@ -1085,7 +1452,7 @@ def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
         exit_code = CONTAINMENT_EXIT_CODE
 
     process_group_exists = bool(
-        process is not None and _process_group_exists(process.pid)
+        process is not None and _has_process_tree(process)
     )
     if cleanup_report is not None:
         process_group_exists = cleanup_report.process_group_exists
@@ -1109,6 +1476,9 @@ def _run(request: RunRequest, signal_capture: SignalCapture) -> int:
             "remainingMembers": [],
             "remainingSnapshotError": None,
         }
+
+    if WINDOWS:
+        cleanup_payload["backend"] = "windows_job"
 
     if operational_error is not None:
         if reason == "start_failed":
@@ -1200,6 +1570,13 @@ def _print_operational_error(error: OperationalError) -> None:
 
 def main(argv: Sequence[str]) -> int:
     try:
+        if WINDOWS and sys.version_info < (3, 13):
+            raise OperationalError(
+                "Python 3.13 or newer is required on Windows",
+                code="python_unavailable",
+                fix="use a Windows Python 3.13+ executable for private run directories",
+                exit_code=START_FAILURE_EXIT_CODE,
+            )
         request = parse_request(argv, base_environment=os.environ)
         return run(request)
     except ValidationError as exc:

@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "install.sh"
 
 
+@unittest.skipIf(os.name == "nt", "requires the POSIX installer")
 class InstallTests(unittest.TestCase):
     def test_installs_and_updates_runnable_command_under_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

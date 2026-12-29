@@ -3,17 +3,20 @@
 `run-command` is a transport for ad hoc project commands that do not yet
 have a dedicated gate. It accepts environment changes and a literal argv
 vector, starts the requested executable with `shell=False`, captures output,
-enforces fixed resource bounds, and cleans up the command's process group.
+enforces fixed resource bounds, and cleans up the command's process tree.
 
 ## Python runtime
 
-The runner requires Python 3.10 or newer and uses only the Python standard
-library. The wrapper selects `python3` from `PATH` after checking its version.
+The runner uses only the Python standard library. On macOS and Linux it
+requires Python 3.10 or newer. The wrapper selects `python3` from `PATH`
+after checking its version. Windows requires CPython 3.13 or newer so private
+run directories are created with a Windows ACL. The PowerShell launcher
+selects `EXEC_KIT_PYTHON` when set, or finds `python.exe` on `PATH`.
 It deliberately ignores the project `.venv`: the supervisor must not depend on
 mutable project dependencies or the project's chosen Python version.
 
 The selected interpreter runs with `-I`, which ignores `PYTHON*` settings and
-user site-packages. If `python3` is missing or too old, the wrapper exits with
+user site-packages. If the interpreter is missing or too old, the launcher exits with
 status `126` and prints an actionable error. Its executable, version, and
 isolated-mode state are recorded in `result.json`.
 
@@ -34,7 +37,10 @@ run-command \
 
 The `--` delimiter is mandatory. Runner options must precede it. Every token
 after it becomes one literal child argument; the runner does not parse those
-tokens as shell syntax.
+tokens as shell syntax. On Windows, use a native `.exe` or `.com` command.
+Invoke an interpreter explicitly for scripts. Windows arguments are quoted
+using the Microsoft C runtime convention, and environment names are
+case-insensitive.
 
 The public options are intentionally small:
 
@@ -61,16 +67,17 @@ manifest; only explicitly changed names are recorded.
 
 The runner does not impose its own argv count, argv byte, environment count,
 or environment byte limits. Literal arguments and environment values may
-contain tabs and newlines. NUL is rejected because POSIX process arguments and
+contain tabs and newlines. NUL is rejected because process arguments and
 environment entries cannot contain it; operating-system execution limits still
 apply.
 
 ## Output and artifacts
 
-Each invocation creates a private directory with a short random run ID:
+Each invocation creates a private directory with a short random run ID.
 
 ```text
-/tmp/rc-<uid>/<run-id>/
+/tmp/rc-<uid>/<run-id>/          macOS / Linux
+%TEMP%\exec-kit-<run-id>\       Windows
 ```
 
 The directory contains:
@@ -99,17 +106,16 @@ remains in the artifact files, so automation should consume the paths from the
 start line or `result.json` rather than parse mixed stream output.
 
 Failure tails are capped at the last 100 lines and 32 KiB per stream. Combined
-captured stdout/stderr is limited to 64 MiB. These limits, the 10-second
-heartbeat, a 2-second `SIGTERM` grace period, and a 0.5-second `SIGKILL` settle
-period are fixed rather than configurable per invocation.
+captured stdout/stderr is limited to 64 MiB. The output limits, 10-second
+heartbeat, and platform-specific cleanup timing are fixed per invocation.
 
 ## Process containment
 
-The child starts in a new POSIX session. Timeout, an external signal received
+On macOS and Linux, the child starts in a new POSIX session. Timeout, an external signal received
 by the runner, output overflow, stream failure, or a leaked same-process-group
 descendant triggers cleanup of the entire process group. Cleanup uses one
-absolute deadline: `SIGTERM` is followed by `SIGKILL` if needed, and no
-unbounded `wait()` is used.
+absolute deadline: `SIGTERM` has a 2-second grace period and `SIGKILL` has a
+0.5-second settle period. The runner uses bounded waits.
 
 Before sending a signal, the runner makes a best-effort process-group snapshot
 with a fixed 0.5-second limit. It records PID, PPID, PGID, state, elapsed time,
@@ -132,16 +138,32 @@ The terminal receives one compact summary without command lines:
 [run-command] cleanup: reason=process_leak pgid=12345 members=2 signals=TERM,KILL complete=true duration=2.14s
 ```
 
+On Windows, the child is assigned to a Job Object during process creation.
+The job also contains the child's descendants. If the host does not allow a
+nested job, startup fails with status `126`. Timeout, interruption, excess
+output and leftover processes trigger `TerminateJobObject` with a 0.5-second
+settle period. There is no POSIX signal grace period on this path. Abruptly
+ending the Python supervisor closes the job handle and terminates the job.
+Automation that needs to control the supervisor PID should invoke Python
+directly, since the PowerShell launcher is a separate process.
+
+Windows cleanup reports `backend: windows_job`. `detectedMembers` and
+`remainingMembers` contain PIDs. The compatibility fields `processGroupId`
+and `processGroupExists` contain the root PID and whether the job is still
+active, respectively. `killSent` records a successful call to
+`TerminateJobObject`. The Windows terminal status uses `jobRootPid` and
+`actions`.
+
 Exit codes reserved by the runner are:
 
 - `2`: request validation failed;
 - `124`: command timeout when cleanup completed;
 - `125`: containment, output-limit, stream, artifact, or cleanup failure;
 - `126`: executable or artifact setup failed;
-- `128 + signal`: runner interruption when cleanup completed.
+- `128 + signal`: runner interruption delivered to Python when cleanup completed.
 
-Normal child exit codes are returned unchanged. A child terminated by a signal
-is normalized to `128 + signal`.
+Normal child exit codes are returned unchanged. On POSIX, a child terminated
+by a signal is normalized to `128 + signal`.
 
 ## Errors
 

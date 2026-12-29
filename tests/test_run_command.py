@@ -19,6 +19,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "run-command.sh"
 RUNNER_MODULE_PATH = ROOT / "run-command.py"
+WINDOWS = os.name == "nt"
+RUNNER_COMMAND = (
+    [sys.executable, "-I", "-X", "utf8", str(RUNNER_MODULE_PATH)]
+    if WINDOWS else [str(RUNNER)]
+)
 FIXTURE = ROOT / "tests" / "fixtures" / "run_command_fixture.py"
 
 MODULE_SPEC = importlib.util.spec_from_file_location(
@@ -39,6 +44,8 @@ class RunCommandTests(unittest.TestCase):
         for run_directory in self.run_directories:
             parents.add(run_directory.parent)
             shutil.rmtree(run_directory, ignore_errors=True)
+        if WINDOWS:
+            return
         for directory in sorted(
             parents, key=lambda item: len(item.parts), reverse=True
         ):
@@ -62,10 +69,11 @@ class RunCommandTests(unittest.TestCase):
         if extra_environment:
             environment.update(extra_environment)
         return subprocess.run(
-            [str(RUNNER), *arguments],
+            [*RUNNER_COMMAND, *arguments],
             cwd=ROOT,
             env=environment,
             text=True,
+            encoding="utf-8" if WINDOWS else None,
             capture_output=True,
             check=False,
             timeout=timeout,
@@ -75,7 +83,7 @@ class RunCommandTests(unittest.TestCase):
         match = re.search(r"^\[run-command\] artifacts: (.+)$", stdout, re.MULTILINE)
         self.assertIsNotNone(match, stdout)
         assert match is not None
-        run_directory = Path(match.group(1))
+        run_directory = Path(match.group(1).removesuffix("\r"))
         result_path = run_directory / "result.json"
         self.run_directories.append(run_directory)
         return json.loads(result_path.read_text(encoding="utf-8"))
@@ -184,7 +192,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertIn("default: no overrides", completed.stdout)
         self.assertIn("default: remove none", completed.stdout)
         self.assertIn(
-            "/tmp/rc-<uid>/<run-id>/",
+            RUNNER_MODULE.ARTIFACT_LOCATION,
             completed.stdout,
         )
         self.assertIn("stdout.log, stderr.log, result.json", completed.stdout)
@@ -205,6 +213,7 @@ class RunCommandTests(unittest.TestCase):
             completed.stdout,
         )
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_bootstrap_ignores_supported_project_venv(self) -> None:
         completed = self._bootstrap_fixture(system_supported=True)
 
@@ -214,6 +223,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertTrue(probe["isolated"])
         self.assertEqual(["probe"], probe["arguments"])
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_bootstrap_uses_supported_system_python_in_isolated_mode(self) -> None:
         completed = self._bootstrap_fixture(
             system_supported=True,
@@ -225,6 +235,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertEqual("system", probe["candidate"])
         self.assertTrue(probe["isolated"])
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_bootstrap_rejects_unsupported_system_python_even_with_venv(self) -> None:
         completed = self._bootstrap_fixture(system_supported=False)
 
@@ -386,23 +397,27 @@ class RunCommandTests(unittest.TestCase):
         completed = self._run("--", sys.executable, str(FIXTURE), "success")
         result = self._result(completed)
         run_directory = Path(result["artifacts"]["directory"])
-        expected_base = Path("/tmp") / f"rc-{os.getuid()}"
+        expected_base = RUNNER_MODULE.TEMP_LOGS_ROOT
 
         self.assertEqual(0, completed.returncode, completed.stdout)
         self.assertEqual(expected_base, run_directory.parent)
         self.assertNotIn("manifest=", completed.stdout)
-        self.assertEqual(0o700, run_directory.stat().st_mode & 0o777)
-        for artifact_name in ("stdout", "stderr", "result"):
-            artifact = Path(result["artifacts"][artifact_name])
-            self.assertEqual(0o600, artifact.stat().st_mode & 0o777)
+        if not WINDOWS:
+            self.assertEqual(0o700, run_directory.stat().st_mode & 0o777)
+            for artifact_name in ("stdout", "stderr", "result"):
+                artifact = Path(result["artifacts"][artifact_name])
+                self.assertEqual(0o600, artifact.stat().st_mode & 0o777)
+        else:
+            self.assertTrue(run_directory.name.startswith("exec-kit-"))
+            self.assertEqual("windows_job", result["cleanup"]["backend"])
         self.assertNotIn("fixture-success-stdout", completed.stdout)
         self.assertNotIn("fixture-success-stderr", completed.stdout)
         self.assertEqual("", completed.stderr)
         self.assertEqual(str(ROOT), result["cwd"])
         self.assertEqual(60.0, result["limits"]["timeoutSec"])
-        self.assertEqual(2.0, result["limits"]["graceSec"])
+        self.assertEqual(0.0 if WINDOWS else 2.0, result["limits"]["graceSec"])
         self.assertEqual(0.5, result["limits"]["killSettleSec"])
-        self.assertEqual(0.5, result["limits"]["processSnapshotTimeoutSec"])
+        self.assertEqual(None if WINDOWS else 0.5, result["limits"]["processSnapshotTimeoutSec"])
         self.assertEqual(64 * 1024 * 1024, result["limits"]["maxOutputBytes"])
         self.assertEqual(10.0, result["limits"]["heartbeatSec"])
 
@@ -420,6 +435,9 @@ class RunCommandTests(unittest.TestCase):
             "$(literal)",
             "`literal`",
             "value with spaces",
+            "",
+            'quoted "value" with a trailing slash\\',
+            "Unicode \u0417",
             "line one\nline two",
             "tab\tvalue",
         )
@@ -499,12 +517,17 @@ class RunCommandTests(unittest.TestCase):
         self.assertTrue(result["cleanup"]["attempted"])
         self.assertTrue(result["cleanup"]["complete"])
         self.assertEqual("timeout", result["cleanup"]["trigger"])
-        self.assertTrue(result["cleanup"]["termSent"])
+        if WINDOWS:
+            self.assertTrue(result["cleanup"]["killSent"])
+            self.assertFalse(result["cleanup"]["termSent"])
+        else:
+            self.assertTrue(result["cleanup"]["termSent"])
         self.assertFalse(result["cleanup"]["processGroupExists"])
         self.assertIn("[run-command] cleanup: reason=timeout", completed.stdout)
         self.assertIn("fixture-sleeping", completed.stdout)
         self.assertEqual("", completed.stderr)
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_child_signal_is_normalized_to_shell_compatible_exit_code(self) -> None:
         completed = self._run("--", sys.executable, str(FIXTURE), "signal")
 
@@ -512,6 +535,127 @@ class RunCommandTests(unittest.TestCase):
         result = self._result(completed)
         self.assertEqual(-signal.SIGTERM, result["childExitCode"])
         self.assertEqual(128 + signal.SIGTERM, result["exitCode"])
+
+
+    @unittest.skipUnless(WINDOWS, "requires Windows Job Objects")
+    def test_windows_job_reports_and_terminates_leftover_child(self) -> None:
+        completed = self._run("--", sys.executable, str(FIXTURE), "leak")
+        result = self._result(completed)
+        pid = int(Path(result["artifacts"]["stdout"]).read_text().strip())
+
+        self.assertEqual(125, completed.returncode, completed.stdout)
+        self.assertEqual("process_leak", result["terminationReason"])
+        self.assertEqual(0, result["childExitCode"])
+        self.assertIn({"pid": pid}, result["cleanup"]["detectedMembers"])
+        self.assertTrue(result["cleanup"]["killSent"])
+        self.assertTrue(result["cleanup"]["complete"])
+        self.assertFalse(result["cleanup"]["processGroupExists"])
+        self._assert_windows_process_exited(pid)
+
+    @unittest.skipUnless(WINDOWS, "requires Windows Job Objects")
+    def test_windows_job_closes_when_runner_is_terminated(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            ready = Path(temporary) / "ready.txt"
+            process = subprocess.Popen(
+                [*RUNNER_COMMAND, "--", sys.executable, str(FIXTURE), "tree", str(ready)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            pids = []
+            try:
+                deadline = time.monotonic() + 10
+                while process.poll() is None and time.monotonic() < deadline:
+                    if ready.is_file():
+                        pids = ready.read_text(encoding="ascii").split()
+                        if len(pids) == 2:
+                            break
+                    time.sleep(0.02)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(2, len(pids), stdout + stderr)
+            self._result_from_output(stdout)
+            for pid in pids:
+                self._assert_windows_process_exited(int(pid))
+
+    def _assert_windows_process_exited(self, pid: int) -> None:
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        except OSError as error:
+            if error.winerror != 87:  # ERROR_INVALID_PARAMETER: PID no longer exists.
+                raise
+        else:
+            try:
+                self.assertEqual(0, _winapi.WaitForSingleObject(handle, 3000))
+            finally:
+                _winapi.CloseHandle(handle)
+
+    @unittest.skipUnless(WINDOWS, "requires Windows PowerShell")
+    def test_windows_launcher_accepts_quoted_delimiter(self) -> None:
+        powershell = shutil.which("powershell.exe")
+        self.assertIsNotNone(powershell)
+        completed = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command",
+             "& $env:EXEC_KIT_TEST_LAUNCHER '--' $env:EXEC_KIT_PYTHON "
+             "$env:EXEC_KIT_TEST_FIXTURE success; exit $LASTEXITCODE"],
+            cwd=ROOT,
+            env={
+                **os.environ,
+                "EXEC_KIT_PYTHON": sys.executable,
+                "EXEC_KIT_TEST_LAUNCHER": str(ROOT / "run-command.ps1"),
+                "EXEC_KIT_TEST_FIXTURE": str(FIXTURE),
+            },
+            capture_output=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+        self._result(completed)
+
+    @unittest.skipUnless(WINDOWS, "requires Windows PowerShell")
+    def test_windows_launcher_preserves_argv_and_exit_code(self) -> None:
+        powershell = shutil.which("powershell.exe")
+        self.assertIsNotNone(powershell)
+        literals = ["", 'literal "quote"', "C:\\with spaces\\", "a&b", "\u0417"]
+        arguments = ["--", sys.executable, str(FIXTURE), "observe", *literals]
+        with tempfile.TemporaryDirectory() as temporary:
+            cwd = Path(temporary) / "\u043a\u0430\u0442\u0430\u043b\u043e\u0433 with spaces"
+            cwd.mkdir()
+            completed = subprocess.run(
+                [powershell, "-NoProfile", "-NonInteractive", "-Command",
+                 "$childArgs = ConvertFrom-Json -InputObject $env:EXEC_KIT_TEST_ARGV; "
+                 "& $env:EXEC_KIT_TEST_LAUNCHER @childArgs; exit $LASTEXITCODE"],
+                cwd=cwd,
+                env={
+                    **os.environ,
+                    "EXEC_KIT_PYTHON": sys.executable,
+                    "EXEC_KIT_TEST_LAUNCHER": str(ROOT / "run-command.ps1"),
+                    "EXEC_KIT_TEST_ARGV": json.dumps(arguments),
+                },
+                capture_output=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(7, completed.returncode, completed.stdout + completed.stderr)
+            result = self._result(completed)
+            output = json.loads(Path(result["artifacts"]["stdout"]).read_text(encoding="utf-8"))
+            self.assertEqual(str(cwd.resolve()), output["cwd"])
+            self.assertEqual(literals, output["args"])
+
+    @unittest.skipUnless(WINDOWS, "requires Windows executable resolution")
+    def test_windows_honors_case_insensitive_path_and_rejects_command_scripts(self) -> None:
+        executable = Path(sys.executable)
+        completed = self._run(
+            "--env", f"Path={executable.parent}", "--",
+            executable.stem, str(FIXTURE), "success",
+        )
+        self.assertEqual(0, completed.returncode, completed.stdout)
+        self._result(completed)
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "script.cmd"
+            script.write_text("@echo unexpected", encoding="ascii")
+            rejected = self._run("--", str(script))
+        self.assertEqual(2, rejected.returncode, rejected.stdout)
+        self.assertIn("[invalid_executable]", rejected.stdout)
+        self.assertNotIn("[run-command] artifacts:", rejected.stdout)
 
     @unittest.skipUnless(hasattr(os, "killpg"), "requires POSIX process groups")
     def test_leftover_child_is_killed_and_reported_as_containment_failure(self) -> None:
@@ -540,6 +684,7 @@ class RunCommandTests(unittest.TestCase):
             completed.stdout,
         )
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_process_snapshot_preserves_full_command(self) -> None:
         ps_result = subprocess.CompletedProcess(
             args=["/bin/ps"],
@@ -579,9 +724,10 @@ class RunCommandTests(unittest.TestCase):
             members,
         )
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_snapshot_failure_does_not_block_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
-            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) / "artifacts"
+            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) if WINDOWS else Path(temporary) / "artifacts"
         ), mock.patch.object(
             RUNNER_MODULE,
             "_snapshot_process_group",
@@ -606,9 +752,10 @@ class RunCommandTests(unittest.TestCase):
         self.assertIn("members=?", stdout)
         self.assertEqual("", stderr)
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_cleanup_escalation_records_sigkill(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
-            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) / "artifacts"
+            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) if WINDOWS else Path(temporary) / "artifacts"
         ), mock.patch.object(
             RUNNER_MODULE, "TERMINATION_GRACE_SEC", 0.1
         ), mock.patch.object(
@@ -638,7 +785,7 @@ class RunCommandTests(unittest.TestCase):
 
     def test_output_limit_is_combined_bounded_and_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
-            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) / "artifacts"
+            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) if WINDOWS else Path(temporary) / "artifacts"
         ), mock.patch.object(RUNNER_MODULE, "OUTPUT_LIMIT_BYTES", 1024):
             exit_code, stdout, stderr = self._invoke_module(
                 ["--", sys.executable, str(FIXTURE), "output", "4096"]
@@ -651,6 +798,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertTrue(result["output"]["limitExceeded"])
         self.assertEqual(1024, result["output"]["stdout"]["loggedBytes"])
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_external_signals_are_recorded_and_forwarded_to_cleanup(self) -> None:
         for received_signal in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=received_signal):
@@ -692,7 +840,7 @@ class RunCommandTests(unittest.TestCase):
             original_write(path, payload)
 
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
-            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) / "artifacts"
+            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) if WINDOWS else Path(temporary) / "artifacts"
         ), mock.patch.object(
             RUNNER_MODULE,
             "_write_json_atomic",
@@ -710,7 +858,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertEqual(previous, signal.getsignal(signal.SIGTERM))
 
     def test_artifact_root_conflicts_are_compact_operational_errors(self) -> None:
-        for conflict_kind in ("file", "symlink"):
+        for conflict_kind in (("file",) if WINDOWS else ("file", "symlink")):
             with self.subTest(
                 conflict_kind=conflict_kind
             ), tempfile.TemporaryDirectory() as temporary:
@@ -745,7 +893,7 @@ class RunCommandTests(unittest.TestCase):
             fix="check temporary-directory permissions and available disk space",
         )
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
-            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) / "artifacts"
+            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) if WINDOWS else Path(temporary) / "artifacts"
         ), mock.patch.object(
             RUNNER_MODULE, "_open_private_binary", side_effect=error
         ):
@@ -764,7 +912,7 @@ class RunCommandTests(unittest.TestCase):
 
     def test_manifest_write_failure_is_compact_without_traceback(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
-            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) / "artifacts"
+            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) if WINDOWS else Path(temporary) / "artifacts"
         ), mock.patch.object(
             RUNNER_MODULE.os, "replace", side_effect=OSError("simulated failure")
         ):
@@ -781,10 +929,10 @@ class RunCommandTests(unittest.TestCase):
 
     def test_process_start_failure_is_normalized_and_manifested(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
-            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) / "artifacts"
+            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) if WINDOWS else Path(temporary) / "artifacts"
         ), mock.patch.object(
-            RUNNER_MODULE.subprocess,
-            "Popen",
+            RUNNER_MODULE,
+            "_start_child",
             side_effect=OSError("simulated start race"),
         ):
             exit_code, stdout, stderr = self._invoke_module(
@@ -800,6 +948,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertNotIn("Traceback", stdout + stderr)
         self.assertEqual("", stderr)
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_cleanup_failure_keeps_timeout_as_the_trigger(self) -> None:
         original_cleanup = RUNNER_MODULE._terminate_process_group
 
@@ -811,7 +960,7 @@ class RunCommandTests(unittest.TestCase):
             return report
 
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
-            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) / "artifacts"
+            RUNNER_MODULE, "TEMP_LOGS_ROOT", Path(temporary) if WINDOWS else Path(temporary) / "artifacts"
         ), mock.patch.object(
             RUNNER_MODULE,
             "_terminate_process_group",
@@ -835,6 +984,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertFalse(result["cleanup"]["complete"])
         self.assertEqual("", stderr)
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_cleanup_waits_only_within_absolute_deadline(self) -> None:
         class FakeProcess:
             pid = 424242
@@ -895,6 +1045,7 @@ class RunCommandTests(unittest.TestCase):
             + RUNNER_MODULE.KILL_SETTLE_SEC,
         )
 
+    @unittest.skipIf(WINDOWS, "requires POSIX behavior")
     def test_incomplete_cleanup_captures_remaining_members(self) -> None:
         class FakeProcess:
             pid = 424242

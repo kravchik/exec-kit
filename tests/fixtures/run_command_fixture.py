@@ -46,13 +46,16 @@ def main(argv: list[str]) -> int:
         print("fixture-ignoring-term", flush=True)
         time.sleep(30)
         return 0
-    if mode == "leak":
+    if mode in {"leak", "tree"}:
         child = subprocess.Popen(
             [sys.executable, __file__, "sleep"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        if mode == "tree":
+            Path(argv[1]).write_text(f"{os.getpid()} {child.pid}\n", encoding="ascii")
+            return child.wait()
         print(child.pid, flush=True)
         return 0
     if mode == "output":
